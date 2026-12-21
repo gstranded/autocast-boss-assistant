@@ -2856,14 +2856,54 @@ async function scanPreviewJobs(payload, previewTab, previewRunId = '') {
   return { scan, navigation, previewTab };
 }
 
+function needsPreviewJD(rules) {
+  return ['or', 'not'].some(key => rules?.enabled?.[key] !== false && rules?.[key]?.length > 0);
+}
+
+// 仅用同一 jobId 的详情正文判断 JD。正文不写入任务快照。
+function applyPreviewJD(results, rules, enrichment) {
+  const descriptions = new Map((enrichment?.descriptions || [])
+    .filter(item => item.jobId && typeof item.description === 'string')
+    .map(item => [item.jobId, item.description.trim()]));
+  const attempted = new Set(enrichment?.attempted || []);
+  let missing = 0;
+  for (const row of results) {
+    if (row.decision !== 'pass') continue;
+    const { jobId, securityId, lid } = row.job;
+    const jd = descriptions.get(jobId);
+    if (!jd) {
+      const unchecked = securityId && lid && enrichment?.halted && !attempted.has(jobId);
+      const reason = unchecked ? REASON.FILTER_JD_UNCHECKED : REASON.FILTER_JD_UNAVAILABLE;
+      row.reasonCodes = [reason];
+      row.reasonTexts = [reasonText(reason)];
+      missing++;
+    } else {
+      const match = evaluateJob({ jobId, jd }, { jd: rules });
+      if (match.decision === 'pass') {
+        row.passReasons.push('职位描述已核对');
+        continue;
+      }
+      row.reasonCodes = match.reasonCodes;
+      row.reasonTexts = match.reasonTexts;
+    }
+    row.decision = 'reject';
+    row.selected = false;
+    row.requiresActiveCheck = false;
+    row.passReasons = [];
+  }
+  return missing;
+}
+
 function evaluatePreviewResults(jobs = [], config = {}, todayStats = {}) {
   const history = config.history || [];
   const idempotency = config.idempotency || {};
   const results = [];
+  // 先做本地筛选与去重，再为候选岗位核对详情。
+  const filters = { ...config.filters, jd: undefined };
   for (const job of jobs) {
     const filterRes = evaluateJob(
       job,
-      config.filters,
+      filters,
       config.lists,
       config.settings,
       { deferUnknownActive: true }
@@ -3180,27 +3220,34 @@ async function runPreview(payload = {}, previewTab = null, previewRunId = runner
     const todayStats = await getTodayStats();
     if (!isActive()) return cancelled();
     const results = evaluatePreviewResults(Array.from(collectedJobs.values()), config, todayStats);
-    // 预览期核对 HR 活跃度：直连列表 detail API（不点卡片、不离开列表页），
+    let missingJD = 0;
+    const includeJD = needsPreviewJD(config.filters?.jd);
+    // JD 与 HR 活跃度共用一次详情请求和限频额度，不点卡片、不离开列表页。
     // 让「预览通过」≈「投递会投」，避免队列尾部混入大量的「投递时才被判跳过」岗位。
     // 网络元数据（job.activeText）直接过滤；缺失的逐岗抓取 detail API（限时，熔断 429/403）。
     {
-      const pending = results.filter((row) => row.decision === 'pass' && row.requiresActiveCheck === true);
+      const pending = results.filter(row => row.decision === 'pass' && (includeJD || row.requiresActiveCheck));
       if (pending.length && isActive()) {
         const enrich = await sendToBoss(
           MSG.ENRICH_JOB_ACTIVITY,
           {
-            jobs: pending.slice(0, 80).map((r) => r.job),
+            includeJD,
+            jobs: includeJD ? pending.map(({ job, requiresActiveCheck }) => ({
+              jobId: job.jobId, securityId: job.securityId, lid: job.lid, bossId: job.bossId, requiresActiveCheck
+            })) : pending.slice(0, 80).map((r) => r.job),
             deadlineAt: Date.now() + 60000
           },
           { tabId: sourcePreviewTab?.id || previewTab?.id || null, previewRunId }
         ).catch(() => null);
+        if (!isActive()) return cancelled();
+        if (includeJD) missingJD = applyPreviewJD(results, config.filters.jd, enrich);
         const activities = Array.isArray(enrich?.activities) ? enrich.activities : [];
         if (activities.length) {
           applyPreviewActivityEnrichment(results, activities, config.filters?.activeWithin || []);
-          await log('info', `[预览] HR 活跃度核对（列表接口 detail API，不点卡片）：已核对 ${activities.length}/${pending.length} 岗，不满足的已从队列排除`, { previewRunId });
+          await log('info', `[预览] 岗位详情核对（列表接口 detail API，不点卡片）：本次接口返回 ${activities.length} 岗，候选 ${pending.length} 岗`, { previewRunId });
         }
         if (enrich?.halted) {
-          await log('warn', `[预览] HR 活跃度核对提前停止（${enrich.haltError || '未知原因'}），其余岗位保持投递时核对`, { previewRunId });
+          await log('warn', `[预览] 岗位详情核对提前停止（${enrich.haltError || '未知原因'}），未核对的 JD 不入队，未知 HR 活跃度留待投递时核对`, { previewRunId });
         }
       }
     }
@@ -3225,7 +3272,8 @@ async function runPreview(payload = {}, previewTab = null, previewRunId = runner
     const passRate = summary.scanned ? summary.pass / summary.scanned : 0;
     const warnings = [];
     if (summary.scanned >= 10 && passRate > 0.8) warnings.push('通过率超过 80%，请检查筛选是否过宽');
-    if (summary.scanned >= 10 && passRate < 0.05) warnings.push('通过率低于 5%，请检查筛选是否过严');
+    if (missingJD) warnings.push(`${missingJD} 岗未取得完整职位描述，未入队。每次最多新查 12 岗，可在当前页面再次预览复用近期详情`);
+    if (!missingJD && summary.scanned >= 10 && passRate < 0.05) warnings.push('通过率低于 5%，请检查筛选是否过严');
     const { reachedEnd, timedOut } = normalizePreviewScanTerminalState({
       reachedEnd: scan.scanMeta?.reachedEnd === true,
       timedOut: scan.scanMeta?.timedOut === true,

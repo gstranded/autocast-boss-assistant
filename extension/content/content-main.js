@@ -2197,6 +2197,7 @@ function firstEl(selectors, root = document) {
       componentMeta.bossOnline === true
     );
     const activeText = textOf(activeEl) || networkMeta.activeText || componentMeta.activeText || (online ? "在线" : "");
+    // 卡片摘要仍用于模板和外包识别，不能据此判断 JD 包含/排除词。
     const jd = [textOf(card), tags.join(" ")].join(" ");
 
     if (!jobId) {
@@ -2768,7 +2769,10 @@ function firstEl(selectors, root = document) {
         activeText,
         source: 'activity-prefetch'
       });
-      return { ok: true, ...(metadata || {}), activeText, bossOnline };
+      const body = zpData.jobInfo?.postDescription;
+      const description = actualJobId && actualJobId === expectedJobId && typeof body === 'string'
+        ? body.trim() : '';
+      return { ok: true, ...(metadata || {}), activeText, bossOnline, description };
     } catch (error) {
       return {
         ok: false,
@@ -2790,22 +2794,36 @@ function firstEl(selectors, root = document) {
     const maxChecksRaw = Number(payload.maxChecks);
     const maxChecks = Math.min(12, maxChecksRaw > 0 ? maxChecksRaw : 12);
     const activities = [];
+    const descriptions = [];
+    const attempted = [];
+    // 先复用近期打开过的详情。缓存命中不占请求额度，也不受列表顺序影响。
+    const pending = requested.filter((job) => {
+      if (!payload.includeJD) return true;
+      const cached = jobNetworkMetadata.get(job.jobId);
+      if (!job.jobId || cached?.descriptionJobId !== job.jobId ||
+          typeof cached.description !== 'string' || !cached.description.trim() ||
+          !(cached.descriptionAt > Date.now() - 5 * 60 * 1000)) return true;
+      descriptions.push({ jobId: job.jobId, description: cached.description });
+      return job.requiresActiveCheck === true;
+    });
     let eligibleCount = 0;
     let checkedCount = 0;
     let halted = false;
     let haltError = "";
-    for (const job of requested) {
+    for (const job of pending) {
       if (Date.now() >= deadlineAt) {
         halted = true;
         haltError = "ACTIVITY_DEADLINE";
         break;
       }
-      if (checkedCount >= maxChecks) {
+      if (!job.securityId || !job.lid) continue;
+      if (attempted.length >= maxChecks) {
         halted = true;
         haltError = "ACTIVITY_BUDGET_" + maxChecks;
         break;
       }
       eligibleCount += 1;
+      attempted.push(job.jobId);
       const res = await fetchJobActivityDetail(job, deadlineAt);
       if (res?.halt) {
         halted = true;
@@ -2813,6 +2831,13 @@ function firstEl(selectors, root = document) {
         break;
       }
       if (res?.ok) {
+        if (payload.includeJD && res.description) {
+          descriptions.push({ jobId: job.jobId, description: res.description });
+          rememberJobNetworkMetadata({
+            jobId: job.jobId, descriptionJobId: job.jobId,
+            description: res.description, descriptionAt: Date.now()
+          });
+        }
         // 与「点卡片核对」路径一致：activeText 先经 parseBossActiveLabel 归一化
         // （BOSS 详情接口的原文文案可能与页面标签不同，如「当前在线」），
         // 无法归一化时保留原文，交给 matchActive 判定（与点击路径的未知判定一致）。
@@ -2833,6 +2858,7 @@ function firstEl(selectors, root = document) {
     return {
       ok: true,
       activities,
+      ...(payload.includeJD ? { descriptions, attempted } : {}),
       requestedCount: requested.length,
       eligibleCount,
       checkedCount,

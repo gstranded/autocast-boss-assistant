@@ -62,6 +62,9 @@
       brandName: String(firstDefined(raw.brandName, bossInfo.brandName, '') || '').trim(),
       bossOnline,
       goldHunter: raw.goldHunter === true || raw.goldHunter === 1 || bossInfo.goldHunter === 1,
+      ...(source === 'detail' && jobInfo.encryptId && typeof jobInfo.postDescription === 'string'
+        ? { description: jobInfo.postDescription.trim(), descriptionJobId: String(jobInfo.encryptId), descriptionAt: Date.now() }
+        : {}),
       activeText: bossOnline ? '在线' : activeTimeDesc,
       source
     };
@@ -86,6 +89,7 @@
       };
     }
     if (DETAIL_TARGET.test(href)) {
+      if (Number(payload.code) !== 0) return null;
       const job = compactJobMetadata({
         ...zpData,
         securityId: firstDefined(zpData.securityId, new URL(href, location.origin).searchParams.get('securityId')),
