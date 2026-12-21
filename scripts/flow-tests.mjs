@@ -4,7 +4,8 @@ import { isBossUrl } from "../extension/shared/boss-url.js";
 import { isBossJobListUrl } from "../extension/shared/job-list-navigation.js";
 import { planMessageSegments } from "../extension/shared/message-planner.js";
 import { MESSAGE_MODES } from "../extension/shared/constants.js";
-import { normalizeActiveWithin, matchActive, summarizePreview } from "../extension/shared/filter-engine.js";
+import { REASON, reasonText } from "../extension/shared/reason-codes.js";
+import { evaluateJob, normalizeActiveWithin, matchActive, summarizePreview } from "../extension/shared/filter-engine.js";
 import {
   buildConversationWorkerAttempts,
   CONVERSATION_WORKER_MODE,
@@ -2503,6 +2504,75 @@ test("an exhausted search stops without repeating old jobs or claiming the goal 
   assert.equal(harness.task.status, TASK_STATUS.STOPPED);
   assert.equal(harness.refreshes, 2);
   assert.deepEqual(harness.attempts, ["a"]);
+});
+
+test("preview evaluates JD on verified detail only, after title filtering", () => {
+  const worker = fs.readFileSync("extension/background/service-worker.js", "utf8");
+  const source = extractFunctionSource(worker, "function needsPreviewJD", "function applyPreviewActivityEnrichment");
+  const { needsPreviewJD, evaluatePreviewResults, applyPreviewJD } = new Function(
+    "evaluateJob", "checkDedup", "REASON", "reasonText",
+    source + "; return { needsPreviewJD, evaluatePreviewResults, applyPreviewJD };"
+  )(evaluateJob, () => ({ ok: true }), REASON, reasonText);
+  const rules = { or: ["Agent", "RAG"], not: ["外包"] };
+  assert.equal(needsPreviewJD({ or: ["Agent"], enabled: { or: false } }), false);
+  assert.equal(needsPreviewJD({ not: ["外包"] }), true);
+  assert.equal(needsPreviewJD({ or: [], not: [] }), false);
+  const jobs = ["a", "b", "c", "d", "e", "f"].map(jobId => ({
+    jobId, title: "AI应用开发实习生", securityId: "s", lid: "l", jd: "Python"
+  }));
+  jobs[1].jd = "Agent";
+  jobs[5].title = "其他";
+  const rows = evaluatePreviewResults(jobs, { filters: { title: { or: ["AI"] }, jd: rules } });
+  assert.equal(rows[0].decision, "pass");
+  const missing = applyPreviewJD(rows, rules, {
+    descriptions: [
+      { jobId: "b", description: "Python 后端" },
+      { jobId: "a", description: "负责 Agent 应用设计和 RAG 优化" },
+      { jobId: "c", description: "RAG 外包" },
+      { jobId: "d", description: " " }
+    ],
+    attempted: ["a", "b", "c", "d"], halted: true
+  });
+  assert.equal(missing, 2);
+  assert.deepEqual(rows.map(row => row.reasonCodes[0]), [
+    "OK_PREVIEW_PASS", "FILTER_JD_OR_MISS", "FILTER_JD_NOT_HIT",
+    "FILTER_JD_UNAVAILABLE", "FILTER_JD_UNCHECKED", "FILTER_TITLE_OR_MISS"
+  ]);
+  assert.deepEqual(rows.filter(row => row.selected).map(row => row.job.jobId), ["a"]);
+  assert.equal(rows[0].job.jd, "Python");
+});
+
+test("preview detail shares HR requests, checks identity and reuses recent JD within budget", async () => {
+  const content = fs.readFileSync("extension/content/content-main.js", "utf8");
+  const source = extractFunctionSource(content, "async function fetchJobActivityDetail", "function pageInfo()");
+  const cache = new Map();
+  const remember = item => cache.set(item.jobId, { ...cache.get(item.jobId), ...item }).get(item.jobId);
+  let calls = 0;
+  let encryptId = "a";
+  const fetchDetail = async () => {
+    calls++;
+    return { ok: true, json: async () => ({ code: 0, zpData: {
+      jobInfo: { encryptId, postDescription: " Agent " }, bossInfo: { bossOnline: true }
+    } }) };
+  };
+  const enrich = new Function("fetch", "location", "rememberJobNetworkMetadata", "jobNetworkMetadata",
+    "parseBossActiveLabel", "sleep", source + "; return enrichJobActivities;"
+  )(fetchDetail, { origin: "https://example.test" }, remember, cache, text => text, async () => {});
+  const jobs = ["a", "b"].map(jobId => ({ jobId, securityId: "s", lid: "l" }));
+  const first = await enrich({ jobs, includeJD: true, maxChecks: 1 });
+  assert.deepEqual(first.descriptions, [{ jobId: "a", description: "Agent" }]);
+  assert.equal(first.activities[0].activeText, "在线");
+  assert.equal(first.haltError, "ACTIVITY_BUDGET_1");
+  assert.equal(calls, 1);
+  const mismatch = await enrich({ jobs, includeJD: true });
+  assert.equal(mismatch.haltError, "ACTIVITY_JOB_MISMATCH");
+  assert.deepEqual(mismatch.attempted, ["b"]);
+  assert.deepEqual(mismatch.descriptions, first.descriptions);
+  encryptId = "b";
+  const next = await enrich({ jobs, includeJD: true });
+  assert.deepEqual(next.descriptions.map(item => item.jobId), ["a", "b"]);
+  assert.equal(calls, 3);
+  assert.equal((await enrich({ jobs: [jobs[1]] })).descriptions, undefined);
 });
 
 await runRegisteredTests();
